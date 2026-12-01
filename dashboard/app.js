@@ -28,6 +28,7 @@
     [s.protocols_total, 'protocols accounted for'],
     [s.ranked, 'pre-token ranked'],
     [s.set_aside, 'set aside at market'],
+    [s.products, 'products screened aside'],
     [s.watchlist_covered + '/' + s.watchlist_total, 'watchlist covered'],
     [s.peers, 'peers the model fitted on']
   ];
@@ -39,6 +40,7 @@
   var state = { q: '', lane: 'all', cat: '', sort: 'implied', sel: null };
   var cats = [];
   R.rows.forEach(function (r) { if (r.category && cats.indexOf(r.category) < 0) cats.push(r.category); });
+  R.products.forEach(function (r) { if (r.category && cats.indexOf(r.category) < 0) cats.push(r.category); });
   cats.sort();
   $('cat').innerHTML = '<option value="">All categories</option>' + cats.map(function (c) {
     return '<option value="' + esc(c) + '">' + esc(c) + '</option>';
@@ -63,10 +65,19 @@
     }).sort(SORTS[state.sort]);
   }
 
-  function asideRows() {
+  function asideRows(list) {
     var q = state.q.toLowerCase();
-    return R.setAside.filter(function (r) {
+    return list.filter(function (r) {
       if (q && r.name.toLowerCase().indexOf(q) < 0 && r.slug.indexOf(q) < 0) return false;
+      return true;
+    });
+  }
+
+  function productRows() {
+    var q = state.q.toLowerCase();
+    return R.products.filter(function (r) {
+      if (state.cat && r.category !== state.cat) return false;
+      if (q && r.name.toLowerCase().indexOf(q) < 0 && r.slug.indexOf(q) < 0 && (r.category || '').toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
   }
@@ -74,7 +85,7 @@
   function render() {
     var head = $('boardhead'), body = $('boardbody');
     if (state.lane === 'aside') {
-      var rows = asideRows();
+      var rows = asideRows(R.setAside);
       head.innerHTML = '<tr><th class="l">Protocol</th><th class="l">Symbol</th><th>Market cap</th><th class="l">Why set aside</th></tr>';
       body.innerHTML = rows.length ? rows.map(function (r) {
         return '<tr data-slug="' + esc(r.slug) + '"><td class="l name">' + esc(r.name) + '<span class="slug">' + esc(r.slug) + '</span></td>' +
@@ -82,6 +93,17 @@
           '<td class="l">' + esc(r.reason) + '</td></tr>';
       }).join('') : '<tr><td class="empty" colspan="4">No set-aside protocol matches.</td></tr>';
       $('count').textContent = rows.length + ' live-token protocols, priced at market';
+      return;
+    }
+    if (state.lane === 'products') {
+      var prows = productRows();
+      head.innerHTML = '<tr><th class="l">Protocol</th><th class="l">Category</th><th>TVL</th><th class="l">Why screened aside</th></tr>';
+      body.innerHTML = prows.length ? prows.map(function (r) {
+        return '<tr data-slug="' + esc(r.slug) + '"><td class="l name">' + esc(r.name) + '<span class="slug">' + esc(r.slug) + '</span></td>' +
+          '<td class="l">' + esc(r.category || '—') + '</td><td>' + money(r.tvl_usd) + '</td>' +
+          '<td class="l">' + esc(r.reason) + '</td></tr>';
+      }).join('') : '<tr><td class="empty" colspan="4">No screened product matches.</td></tr>';
+      $('count').textContent = prows.length + ' wrapped, staked or exchange products, screened aside';
       return;
     }
     var list = boardRows();
@@ -117,9 +139,18 @@
     'This board is <b>deterministic</b>: no clock, no randomness, two runs write identical bytes.';
 
   /* ---- detail panel ---- */
-  var FACTOR_LABELS = { growth: 'growth factor', age: 'age factor', breadth: 'breadth factor', noise: 'noise factor' };
+  var FACTOR_LABELS = { growth: 'growth factor', age: 'age factor', breadth: 'breadth factor', noise: 'noise factor', size: 'size factor' };
   function showDetail(slug) {
     var box = $('detail');
+    var prod = R.products.filter(function (r) { return r.slug === slug; })[0];
+    if (state.lane === 'products' && prod) {
+      box.innerHTML = '<h3>' + esc(prod.name) + '</h3><p class="sub">' + esc(prod.slug) + ' · product, screened aside</p>' +
+        '<dl><dt>Category</dt><dd>' + esc(prod.category || '—') + '</dd>' +
+        '<dt>TVL</dt><dd class="implied">' + money(prod.tvl_usd) + '</dd></dl>' +
+        '<p class="reason">' + esc(prod.reason) + '</p>' +
+        '<p class="hint">The model prices launches that have not happened yet. A product of a token that already trades has no launch to price, so it is accounted for here instead of ranked.</p>';
+      return;
+    }
     var aside = R.setAside.filter(function (r) { return r.slug === slug; })[0];
     if (state.lane === 'aside' && aside) {
       box.innerHTML = '<h3>' + esc(aside.name) + '</h3><p class="sub">' + esc(aside.slug) + ' · live token, set aside</p>' +

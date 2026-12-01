@@ -6,8 +6,8 @@
 //
 //   implied = TVL x category multiple x (product of the adjustment factors that survived testing)
 //
-// Every candidate factor — 7-day growth, age, chain breadth, and a noise control built from a hash
-// of the slug — is put through held-out validation twice: the peers are split into two halves by
+// Every candidate factor — 7-day growth, age, chain breadth, protocol size, and a noise control
+// built from a hash of the slug — is put through held-out validation twice: the peers are split into two halves by
 // slug-hash parity, the model is fitted on one half and scored on the other, then the halves swap.
 // A factor is kept only if it lowers the held-out median absolute log error in BOTH directions by
 // more than a small margin; otherwise it is dropped and the verdict is published in the data the
@@ -110,11 +110,47 @@ export function isPeer(p: SnapshotProtocol): boolean {
   return !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0;
 }
 
+// ---------------------------------------------------------------- the product screen
+
+/** Categories that are products of assets that already trade, never pre-token launches. */
+const PRODUCT_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
+/** Exchange names: a protocol whose name opens with one of these, followed by a space, is the exchange's own product. */
+const PRODUCT_EXCHANGES = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
+const PRODUCT_WORD = /\b(wrapped|staked|staking)\b/i;
+const VERSION_END = / (V2|v2|2\.0)$/;
+
+/**
+ * Why a pre-token protocol is screened aside as a product, or null when it belongs on the board.
+ * A wrapped, staked or bridged claim on a token that already trades — or an exchange's own
+ * product — has no pre-token launch to price or farm, however large its TVL: WBTC's billions are
+ * Bitcoin's value passing through, not a launch waiting to happen. This mirrors the exclusion the
+ * snapshot's own watchlist applies. Watchlist slugs are exempt: the watchlist is the reader's own
+ * call, and every one of its slugs must stay on the board.
+ */
+export function productReason(p: SnapshotProtocol, watch: Set<string>): string | null {
+  if (watch.has(p.slug)) return null;
+  const word = PRODUCT_WORD.exec(p.name);
+  if (word !== null) {
+    return word[1]!.toLowerCase() === 'wrapped'
+      ? 'Wrapped or bridged product: the parent token already trades, so there is no pre-token launch to farm.'
+      : 'Staked product: the underlying token already trades, so there is no pre-token launch to farm.';
+  }
+  if (VERSION_END.test(p.name)) return 'A later version of a protocol line whose token already trades: no pre-token launch to farm.';
+  const exchange = PRODUCT_EXCHANGES.find((e) => p.name.startsWith(`${e} `));
+  if (exchange !== undefined) return `${exchange}'s own product: an exchange does not launch a farmable pre-token.`;
+  if (p.category !== null && PRODUCT_CATEGORIES.has(p.category)) {
+    return `${p.category} product: a claim on assets that already trade, not a pre-token launch.`;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- the fitted value model
 
-/** The candidate adjustment terms, in the order the validation tests them. */
-export type TermName = 'growth' | 'age' | 'breadth' | 'noise';
-export const TERM_ORDER: TermName[] = ['growth', 'age', 'breadth', 'noise'];
+/** The candidate adjustment terms, in the order the validation tests them. Size is tested last,
+ * after the original four, so each earlier term's verdict is computed against the same model it
+ * faced before size existed. */
+export type TermName = 'growth' | 'age' | 'breadth' | 'noise' | 'size';
+export const TERM_ORDER: TermName[] = ['growth', 'age', 'breadth', 'noise', 'size'];
 
 /** Human labels for the dashboard's validation strip. */
 export const TERM_LABELS: Record<TermName, string> = {
@@ -122,6 +158,7 @@ export const TERM_LABELS: Record<TermName, string> = {
   age: 'protocol age',
   breadth: 'chain breadth',
   noise: 'noise control (slug hash)',
+  size: 'protocol size (log10 TVL)',
 };
 
 /** The weight grids each term is fitted over, on the training peers only. */
@@ -130,10 +167,11 @@ const WEIGHT_GRIDS: Record<TermName, number[]> = {
   age: [-0.6, -0.3, 0, 0.3, 0.6, 0.9],
   breadth: [-0.3, -0.15, 0, 0.15, 0.3, 0.45],
   noise: [-1, -0.5, 0, 0.5, 1],
+  size: [-0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3],
 };
 
-/** How far a category median is shrunk toward the global median, per peer it lacks. */
-const SHRINK_PEERS = 4;
+/** A category median is shrunk toward the global median with weight n/(n+SHRINK_PEERS) of its own. */
+const SHRINK_PEERS = 10;
 /** A term must beat the model without it by more than this relative margin, in both directions. */
 const KEEP_MARGIN = 0.002;
 /** The age a peer or candidate is treated as having when the snapshot records no listing date. */
@@ -150,6 +188,11 @@ export function termFactor(term: TermName, weight: number, p: SnapshotProtocol, 
     f = 1 + weight * (Math.min(years, 5) / 5 - 0.5);
   } else if (term === 'breadth') {
     f = 1 + (weight * Math.log(Math.max(1, p.chains.length))) / 2;
+  } else if (term === 'size') {
+    // A slope on log10 TVL, centred on $100M (10^8): each decade of size above or below that centre
+    // scales the value by 10^weight, so a fitted slope of -0.2 prices a $1B protocol at 0.63x an
+    // otherwise identical $100M one — the multiple itself falls (or rises) with protocol size.
+    f = Math.pow(10, weight * (Math.log10(Math.max(1, p.tvl_usd)) - 8));
   } else {
     f = 1 + weight * (hash01(p.slug) - 0.5);
   }
@@ -164,20 +207,44 @@ export interface FittedModel {
   terms: TermName[];
 }
 
-/** Category multiples fitted on `train`: each category's median mcap/TVL, shrunk to the global. */
+/** The q-th percentile of an ascending-sorted list, by linear interpolation between closest ranks. */
+function percentile(sorted: number[], q: number): number {
+  if (sorted.length === 1) return sorted[0]!;
+  const at = q * (sorted.length - 1);
+  const lo = Math.floor(at);
+  const hi = Math.ceil(at);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+}
+
+/**
+ * Category multiples fitted on `train`: each category's median mcap/TVL, made robust three ways.
+ * (1) Peer multiples are winsorised at their 5th and 95th percentiles before any median is taken:
+ * one freak peer otherwise sets its whole category's price — Prediction Market's only peer trades
+ * at 400x TVL, and unwinsorised it priced Polymarket International at $25.7B on $320M of TVL.
+ * (2) Each category median is shrunk toward the global median with weight n/(n+10), so a category
+ * with a single peer is priced almost entirely by the global record, not by that one observation.
+ * (3) The final multiple is capped at the 95th percentile of peer multiples, so no category is
+ * priced beyond what all but the most extreme 5% of peers actually achieved.
+ */
 function fitMultiples(train: SnapshotProtocol[]): { global: number; multiples: Map<string, number> } {
-  const global = median(train.map((p) => p.mcap_usd! / p.tvl_usd));
+  const ratios = train.map((p) => p.mcap_usd! / p.tvl_usd);
+  const sorted = [...ratios].sort((a, b) => a - b);
+  const p05 = percentile(sorted, 0.05);
+  const p95 = percentile(sorted, 0.95);
+  const winsorised = ratios.map((r) => clamp(r, p05, p95));
+  const global = median(winsorised);
   const byCategory = new Map<string, number[]>();
-  for (const p of train) {
+  train.forEach((p, i) => {
     const key = p.category ?? '';
     const list = byCategory.get(key) ?? [];
-    list.push(p.mcap_usd! / p.tvl_usd);
+    list.push(winsorised[i]!);
     byCategory.set(key, list);
-  }
+  });
   const multiples = new Map<string, number>();
-  for (const [category, ratios] of byCategory) {
-    const n = ratios.length;
-    multiples.set(category, (n * median(ratios) + SHRINK_PEERS * global) / (n + SHRINK_PEERS));
+  for (const [category, rs] of byCategory) {
+    const n = rs.length;
+    const shrunk = (n * median(rs) + SHRINK_PEERS * global) / (n + SHRINK_PEERS);
+    multiples.set(category, Math.min(shrunk, p95));
   }
   return { global, multiples };
 }
@@ -396,18 +463,28 @@ export interface SetAsideRow {
   reason: string;
 }
 
+/** A pre-token protocol screened aside as a product: no launch to price, with the reason why. */
+export interface ProductRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  tvl_usd: number;
+  reason: string;
+}
+
 /** The headline counts the dashboard's integrity strip renders. */
 export interface RadarStats {
   as_of: string;
   protocols_total: number;
   ranked: number;
   set_aside: number;
+  products: number;
   watchlist_covered: number;
   watchlist_total: number;
   peers: number;
 }
 
-/** Everything data.js carries: stats, the validation record, the ranked rows, the set-aside list. */
+/** Everything data.js carries: stats, the validation record, the ranked rows, both set-aside lists. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -416,6 +493,7 @@ export interface RadarData {
   validation: Validation;
   rows: RadarRow[];
   setAside: SetAsideRow[];
+  products: ProductRow[];
 }
 
 /** Why a tokenised protocol is set aside, in one short sentence from its own record. */
@@ -428,7 +506,9 @@ function setAsideReason(p: SnapshotProtocol): string {
 
 /**
  * Build the whole radar from the snapshot: validate the terms on the peers' record, refit on all
- * peers, price every pre-token protocol, rank them, and set the tokenised protocols aside at market.
+ * peers, screen wrapped and exchange products out of the pre-token pool, price and rank what is
+ * left, and set the tokenised protocols aside at market. Every protocol is accounted for exactly
+ * once: ranked, set aside at market, or screened aside as a product.
  */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const asOf = snapshot.as_of;
@@ -438,8 +518,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const odds = categoryOdds(snapshot);
   const watch = new Set(snapshot.watchlist);
 
+  const screened = new Map<string, string>();
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p)) continue;
+    const reason = productReason(p, watch);
+    if (reason !== null) screened.set(p.slug, reason);
+  }
+
   const scored = snapshot.protocols
-    .filter(isPreToken)
+    .filter((p) => isPreToken(p) && !screened.has(p.slug))
     .map((p) => {
       const multiple = multipleFor(model, p.category);
       const factors: Partial<Record<TermName, number>> = {};
@@ -491,6 +578,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .map((p) => ({ slug: p.slug, name: p.name, symbol: p.symbol, mcap_usd: p.mcap_usd, reason: setAsideReason(p) }))
     .sort((a, b) => (b.mcap_usd ?? -1) - (a.mcap_usd ?? -1) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
 
+  const products: ProductRow[] = snapshot.protocols
+    .filter((p) => screened.has(p.slug))
+    .map((p) => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, reason: screened.get(p.slug)! }))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+
   const validation: Validation = {
     method:
       'Peers split into two halves by slug-hash parity. Each candidate term is fitted on one half and scored by median absolute log error on the other, then the halves swap. A term is kept only if it lowers the held-out error in both directions by more than the keep margin.',
@@ -513,6 +605,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       protocols_total: snapshot.protocols.length,
       ranked: rows.length,
       set_aside: setAside.length,
+      products: products.length,
       watchlist_covered: rows.filter((r) => r.lane === 'watchlist').length,
       watchlist_total: snapshot.watchlist.length,
       peers: peers.length,
@@ -520,6 +613,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     validation,
     rows,
     setAside,
+    products,
   };
   return { board, radar };
 }
@@ -565,9 +659,15 @@ export function parseSnapshot(text: string): Snapshot {
 
 /** Why a board is not one the gate will take, or null: coverage, ranks, order, spread, and farm steps. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
-  const preToken = snapshot.protocols.filter(isPreToken).length;
-  if (board.length !== preToken) return `the board ranks ${board.length} rows but the snapshot holds ${preToken} pre-token protocols`;
+  const watch = new Set(snapshot.watchlist);
+  const preToken = snapshot.protocols.filter(isPreToken);
+  const screened = preToken.filter((p) => productReason(p, watch) !== null);
+  if (board.length !== preToken.length - screened.length) {
+    return `the board ranks ${board.length} rows but the snapshot holds ${preToken.length} pre-token protocols, ${screened.length} of them screened aside as products`;
+  }
   const slugs = new Set(board.map((r) => r.slug));
+  const leaked = screened.filter((p) => slugs.has(p.slug));
+  if (leaked.length > 0) return `the board ranks ${leaked.length} screened products: ${leaked.slice(0, 5).map((p) => p.slug).join(', ')}`;
   const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slugs: ${missing.slice(0, 5).join(', ')}`;
   const ranks = board.map((r) => r.rank).sort((a, b) => a - b);

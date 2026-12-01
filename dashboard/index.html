@@ -12,9 +12,11 @@
     <h1>TOKEN LAUNCH RADAR <span class="v">v2</span></h1>
     <p class="asof">Snapshot <span id="asof">—</span> · model <span id="modelver">—</span></p>
   </div>
-  <p class="lede">Every pre-token protocol in the snapshot, priced by a model fitted on the protocols
-  that already launched — each adjustment term kept only if it survived two held-out tests — with
-  launch odds from each category's own record and a costed farm plan per row.</p>
+  <p class="lede">Every farmable pre-token protocol in the snapshot, priced by a model fitted on the
+  protocols that already launched — each adjustment term kept only if it survived two held-out
+  tests — with launch odds from each category's own record and a costed farm plan per row. Wrapped,
+  staked and exchange products are screened aside: their parent tokens already trade, so there is
+  no launch to price.</p>
   <section id="kpis" class="strip" aria-label="Integrity strip"></section>
   <section id="validation" class="validation" aria-label="Held-out validation">
     <h2 class="vh">Held-out validation — every term tested twice</h2>
@@ -32,6 +34,7 @@
         <option value="watchlist">Watchlist</option>
         <option value="early">Early</option>
         <option value="aside">Set aside (live tokens)</option>
+        <option value="products">Set aside (products)</option>
       </select>
     </label>
     <label>Category <select id="cat"><option value="">All categories</option></select></label>
@@ -63,8 +66,9 @@
 
 <footer>
   <p id="foot">Values are model estimates fitted on the snapshot's peer record, not market prices.
-  Set-aside protocols already trade and are shown at market cap. The board is deterministic: two runs
-  over the same snapshot write identical bytes.</p>
+  Set-aside protocols already trade and are shown at market cap; screened products are claims on
+  tokens that already trade, so there is no launch to price or farm. The board is deterministic:
+  two runs over the same snapshot write identical bytes.</p>
 </footer>
 
 <script src="../data.js"></script>
